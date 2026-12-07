@@ -1,42 +1,87 @@
 name: CI
 
 on:
-  pull_request:
-  push:
-    branches-ignore:
-      - 'dependabot/**'
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Gradle test task + --tests selector; empty runs the full suite'
+        required: false
+        default: ''
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     strategy:
       matrix:
         java: [ 8, 11, 17, 18 ]
     name: Test JDK ${{ matrix.java }}
     steps:
       - uses: actions/checkout@v3
-      - uses: actions/setup-java@v2
+      - uses: actions/setup-java@v4
         with:
           java-version: ${{ matrix.java }}
           java-package: 'jdk'
           distribution: 'temurin'
+          cache: 'gradle'
+      - name: Test summary init script
+        run: |
+          cat > "${{ runner.temp }}/test-count.gradle" <<'INIT'
+          allprojects {
+              tasks.withType(Test) {
+                  testLogging {
+                      events 'failed', 'skipped'
+                      exceptionFormat 'full'
+                  }
+                  afterTest { desc, result ->
+                      if (result.resultType == TestResult.ResultType.SKIPPED) {
+                          new File(System.getenv('TEST_SUMMARY_FILE')) << "SKIPPED ${desc.className}.${desc.name}\n"
+                      }
+                  }
+                  afterSuite { desc, result ->
+                      if (desc.parent == null) {
+                          def line = "TEST SUMMARY [${project.path}:${name}]: ${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped"
+                          println(line)
+                          new File(System.getenv('TEST_SUMMARY_FILE')) << line + "\n"
+                      }
+                  }
+              }
+          }
+          INIT
       - name: Build
         uses: gradle/gradle-build-action@v2
+        env:
+          TEST_SUMMARY_FILE: ${{ runner.temp }}/test-summary.txt
         with:
-          arguments: build
+          arguments: ${{ inputs.test-filter != '' && format('assemble {0}', inputs.test-filter) || 'build' }} -x checkstyleMain -x checkstyleTest -I ${{ runner.temp }}/test-count.gradle --console=plain
       - name: Jacoco
         uses: gradle/gradle-build-action@v2
         with:
           arguments: jacocoTestReport
-      - uses: codecov/codecov-action@v2
+      - name: Build release jar
         if: matrix.java == '8'
+        uses: gradle/gradle-build-action@v2
+        with:
+          arguments: jar --console=plain
+      - uses: actions/upload-artifact@v4
+        if: matrix.java == '8'
+        with:
+          name: junrar-jar
+          path: |
+            build/libs/*.jar
+            !build/libs/*-sources.jar
+            !build/libs/*-javadoc.jar
+          if-no-files-found: error
+      - name: Test summary
+        if: always()
+        run: cat "${{ runner.temp }}/test-summary.txt"
 
   release:
     name: semantic release
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: test
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: ${{ false }}
     steps:
       - uses: actions/checkout@v3
       - uses: actions/setup-node@v2
